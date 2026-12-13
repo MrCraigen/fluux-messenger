@@ -1,0 +1,145 @@
+name: Build signed Fluux Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: 'Local Android candidate version (not an upstream release claim)'
+        required: true
+        default: 'v0.19.1-alpha.1'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fluux-android-signed
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'MrCraigen/fluux-messenger' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout exact workflow commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare local candidate tag
+        env:
+          TAG: ${{ inputs.version_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
+          else
+            git tag "$TAG" "$GITHUB_SHA"
+          fi
+          test -f .github/actions/build-android-release/action.yml
+          test -f scripts/android-release.py
+
+      - name: Build and verify unsigned APK
+        id: android
+        uses: ./.github/actions/build-android-release
+        with:
+          tag: ${{ inputs.version_tag }}
+          commit: ${{ github.sha }}
+
+      - name: Collect unsigned APK
+        env:
+          APK: ${{ steps.android.outputs.apk }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$APK"
+          mkdir -p "$RUNNER_TEMP/fluux-unsigned"
+          cp -- "$APK" "$RUNNER_TEMP/fluux-unsigned/unsigned.apk"
+
+      - name: Upload unsigned APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Fluux-unsigned-ARM64
+          path: ${{ runner.temp }}/fluux-unsigned/unsigned.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout signing helper at exact reviewed commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare signing tools
+        env:
+          TAG: ${{ inputs.version_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
+          else
+            git tag "$TAG" "$GITHUB_SHA"
+          fi
+          sdkmanager 'build-tools;36.0.0'
+          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+
+      - name: Download unsigned APK
+        uses: actions/download-artifact@v7
+        with:
+          name: Fluux-unsigned-ARM64
+          path: ${{ runner.temp }}/fluux-unsigned
+
+      - name: Sign and verify APK
+        env:
+          TAG: ${{ inputs.version_tag }}
+          KEYSTORE_B64: ${{ secrets.FLUUX_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.FLUUX_KEY_ALIAS }}
+          FLUUX_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.FLUUX_KEYSTORE_PASSWORD }}
+          FLUUX_ANDROID_KEY_PASSWORD: ${{ secrets.FLUUX_KEYSTORE_PASSWORD }}
+          FINGERPRINT: ${{ vars.FLUUX_SIGNER_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${KEYSTORE_B64:?Missing FLUUX_KEYSTORE_BASE64}"
+          : "${KEY_ALIAS:?Missing FLUUX_KEY_ALIAS}"
+          : "${FLUUX_ANDROID_KEYSTORE_PASSWORD:?Missing FLUUX_KEYSTORE_PASSWORD}"
+          [[ "$FINGERPRINT" =~ ^[0-9a-fA-F]{64}$ ]] || { echo 'Missing or invalid FLUUX_SIGNER_SHA256'; exit 1; }
+          FINGERPRINT=${FINGERPRINT,,}
+          work=$(mktemp -d "$RUNNER_TEMP/fluux-sign.XXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$work/fluux.p12"
+          unset KEYSTORE_B64
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          unsigned="$RUNNER_TEMP/fluux-unsigned/unsigned.apk"
+          out="$RUNNER_TEMP/fluux-signed"
+          mkdir -p "$out"
+          name="fluux-${TAG}-android-arm64.apk"
+          test -s "$unsigned"
+          python3 -B scripts/android-release.py sign "$tools" "$TAG" "$unsigned" "$work/signed.apk" "$FINGERPRINT" "$work/fluux.p12" "$KEY_ALIAS"
+          python3 -B scripts/android-release.py verify "$tools" "$TAG" "$unsigned" "$work/signed.apk" "$FINGERPRINT"
+          cp -- "$work/signed.apk" "$out/$name"
+          cd "$out"
+          sha256sum "$name" > SHA256SUMS.txt
+          printf 'Source commit: %s\nAndroid candidate: %s\nSigner SHA256: %s\n' "$GITHUB_SHA" "$TAG" "$FINGERPRINT" > BUILD-INFO.txt
+
+      - name: Upload signed APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Fluux-signed-ARM64
+          path: ${{ runner.temp }}/fluux-signed/
+          if-no-files-found: error
+          retention-days: 30
