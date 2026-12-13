@@ -1,0 +1,255 @@
+name: Fluux Android upstream releases
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fluux-android-upstream
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.repository == 'MrCraigen/fluux-messenger' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.select.outputs.build }}
+      tag: ${{ steps.select.outputs.tag }}
+      commit: ${{ steps.select.outputs.commit }}
+    steps:
+      - name: Select latest stable upstream release
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'build=false' >> "$GITHUB_OUTPUT"
+          tag=$(gh api repos/processone/fluux-messenger/releases/latest --jq .tag_name)
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Unsupported stable release tag: $tag"; exit 0
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          export TAG="$tag"
+          export RELEASES="$RUNNER_TEMP/releases.json"
+          python3 - <<'PYCODE' > "$RUNNER_TEMP/decision"
+          import os, re, json
+          from pathlib import Path
+          pattern = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alpha|beta|rc)\.([1-9][0-9]*))?')
+          def code(tag):
+              m = pattern.fullmatch(tag)
+              if not m:
+                  raise ValueError(f'Unsupported version: {tag}')
+              major, minor, patch = map(int, m.group(1,2,3))
+              kind, n = m.group(4,5)
+              if minor > 999 or patch > 999 or (n and not 1 <= int(n) <= 31):
+                  raise ValueError(f'Out-of-range version: {tag}')
+              slot = 99 if kind is None else {'alpha':0,'beta':32,'rc':64}[kind] + int(n)
+              value = (major*1000000+minor*1000+patch)*100+slot
+              if not 0 < value <= 2100000000:
+                  raise ValueError(f'Invalid Android versionCode: {value}')
+              return value
+          tag = os.environ['TAG']
+          floor = code('v0.19.1-alpha.2') # already installed and tested
+          data = Path(os.environ['RELEASES']).read_text()
+          decoder = json.JSONDecoder()
+          releases = []
+          while data.strip():
+              obj, end = decoder.raw_decode(data.lstrip())
+              releases.extend(obj)
+              data = data.lstrip()[end:]
+          for release in releases:
+              name = release['tag_name']
+              if not name.startswith('android-v'):
+                  continue
+              if release['draft']:
+                  raise SystemExit(f'Unfinished Android draft {name}; inspect it before continuing.')
+              floor = max(floor, code(name.removeprefix('android-')))
+          print('build' if code(tag) > floor else 'skip')
+          PYCODE
+          if [[ $(cat "$RUNNER_TEMP/decision") != build ]]; then
+            echo "Already published or no upgrade: $tag"; exit 0
+          fi
+          refs=$(git ls-remote --exit-code https://github.com/processone/fluux-messenger.git "refs/tags/$tag" "refs/tags/$tag^{}")
+          commit=$(printf '%s\n' "$refs" | awk '$2 ~ /\^\{\}$/ {print $1}')
+          if [[ -z "$commit" ]]; then
+            commit=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$tag" '$2 == ref {print $1}')
+          fi
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          # Check presence at the exact source commit; missing support is a clean skip.
+          gh api "repos/processone/fluux-messenger/git/trees/$commit?recursive=1" > "$RUNNER_TEMP/tree.json"
+          jq -e '.truncated == false' "$RUNNER_TEMP/tree.json" >/dev/null
+          if ! jq -e '([.tree[].path] | index(".github/actions/build-android-release/action.yml") != null and index("scripts/android-release.py") != null)' "$RUNNER_TEMP/tree.json" >/dev/null; then
+            echo "$tag lacks the required Android release components"; exit 0
+          fi
+          printf 'tag=%s\ncommit=%s\nbuild=true\n' "$tag" "$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout exact upstream release
+        uses: actions/checkout@v7
+        with:
+          repository: processone/fluux-messenger
+          ref: refs/tags/${{ needs.discover.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify source identity
+        env:
+          TAG: ${{ needs.discover.outputs.tag }}
+          COMMIT: ${{ needs.discover.outputs.commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$COMMIT"
+
+      - name: Build and verify unsigned APK
+        id: android
+        uses: ./.github/actions/build-android-release
+        with:
+          tag: ${{ needs.discover.outputs.tag }}
+          commit: ${{ needs.discover.outputs.commit }}
+
+      - name: Collect unsigned APK
+        env:
+          APK: ${{ steps.android.outputs.apk }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$APK"
+          mkdir -p "$RUNNER_TEMP/fluux-unsigned"
+          cp -- "$APK" "$RUNNER_TEMP/fluux-unsigned/unsigned.apk"
+
+      - name: Upload unsigned APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Fluux-unsigned-ARM64
+          path: ${{ runner.temp }}/fluux-unsigned/unsigned.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    needs: [discover, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout signing helper at exact reviewed commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare signing tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${ANDROID_HOME:?Android SDK is not configured on this runner}"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          if [[ ! -x "$tools/apksigner" || ! -x "$tools/zipalign" || ! -x "$tools/aapt2" ]]; then
+            sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            if [[ ! -x "$sdkmanager" ]]; then
+              sdkmanager=$(command -v sdkmanager) || { echo 'Android sdkmanager not found'; exit 1; }
+            fi
+            "$sdkmanager" --sdk_root="$ANDROID_HOME" 'build-tools;36.0.0'
+          fi
+          test -x "$tools/apksigner"
+          test -x "$tools/zipalign"
+          test -x "$tools/aapt2"
+
+      - name: Download unsigned APK
+        uses: actions/download-artifact@v7
+        with:
+          name: Fluux-unsigned-ARM64
+          path: ${{ runner.temp }}/fluux-unsigned
+
+      - name: Sign and verify APK
+        env:
+          TAG: ${{ needs.discover.outputs.tag }}
+          SOURCE_COMMIT: ${{ needs.discover.outputs.commit }}
+          KEYSTORE_B64: ${{ secrets.FLUUX_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.FLUUX_KEY_ALIAS }}
+          FLUUX_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.FLUUX_KEYSTORE_PASSWORD }}
+          FLUUX_ANDROID_KEY_PASSWORD: ${{ secrets.FLUUX_KEYSTORE_PASSWORD }}
+          FINGERPRINT: ${{ vars.FLUUX_SIGNER_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${KEYSTORE_B64:?Missing FLUUX_KEYSTORE_BASE64}"
+          : "${KEY_ALIAS:?Missing FLUUX_KEY_ALIAS}"
+          : "${FLUUX_ANDROID_KEYSTORE_PASSWORD:?Missing FLUUX_KEYSTORE_PASSWORD}"
+          [[ "$FINGERPRINT" =~ ^[0-9a-fA-F]{64}$ ]] || { echo 'Missing or invalid FLUUX_SIGNER_SHA256'; exit 1; }
+          FINGERPRINT=${FINGERPRINT,,}
+          work=$(mktemp -d "$RUNNER_TEMP/fluux-sign.XXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$work/fluux.p12"
+          unset KEYSTORE_B64
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          unsigned="$RUNNER_TEMP/fluux-unsigned/unsigned.apk"
+          out="$RUNNER_TEMP/fluux-signed"
+          mkdir -p "$out"
+          name="fluux-${TAG}-android-arm64.apk"
+          test -s "$unsigned"
+          python3 -B scripts/android-release.py sign "$tools" "$TAG" "$unsigned" "$work/signed.apk" "$FINGERPRINT" "$work/fluux.p12" "$KEY_ALIAS"
+          python3 -B scripts/android-release.py verify "$tools" "$TAG" "$unsigned" "$work/signed.apk" "$FINGERPRINT"
+          cp -- "$work/signed.apk" "$out/$name"
+          cd "$out"
+          sha256sum "$name" > SHA256SUMS.txt
+          printf 'Source commit: %s\nUpstream tag: %s\nSigner SHA256: %s\nSigning helper commit: %s\n' "$SOURCE_COMMIT" "$TAG" "$FINGERPRINT" "$GITHUB_SHA" > BUILD-INFO.txt
+
+      - name: Upload signed APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Fluux-signed-ARM64
+          path: ${{ runner.temp }}/fluux-signed/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: [discover, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified APK
+        uses: actions/download-artifact@v7
+        with:
+          name: Fluux-signed-ARM64
+          path: ${{ runner.temp }}/fluux-publish
+
+      - name: Publish new Android release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.discover.outputs.tag }}
+          COMMIT: ${{ needs.discover.outputs.commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/fluux-publish"
+          name="fluux-${TAG}-android-arm64.apk"
+          test -s "$name"
+          sha256sum --check SHA256SUMS.txt
+          grep -Fx "Source commit: $COMMIT" BUILD-INFO.txt
+          release="android-$TAG"
+          # Create a fork-specific tag at the actual upstream source, never at fork main.
+          git init --bare "$RUNNER_TEMP/release.git"
+          git -C "$RUNNER_TEMP/release.git" fetch --no-tags https://github.com/processone/fluux-messenger.git "refs/tags/$TAG:refs/tags/$TAG"
+          test "$(git -C "$RUNNER_TEMP/release.git" rev-parse "refs/tags/$TAG^{commit}")" = "$COMMIT"
+          gh auth setup-git
+          git -C "$RUNNER_TEMP/release.git" push "https://github.com/$GITHUB_REPOSITORY.git" "$COMMIT:refs/tags/$release"
+          gh release create "$release" "$name" SHA256SUMS.txt BUILD-INFO.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "Fluux Messenger $TAG (Android ARM64, unofficial)" \
+            --notes "Unofficial Android build signed by MrCraigen, not ProcessOne. Upstream: https://github.com/processone/fluux-messenger/releases/tag/$TAG . Source: $COMMIT . Experimental Android support; see BUILD-INFO.txt and SHA256SUMS.txt."
