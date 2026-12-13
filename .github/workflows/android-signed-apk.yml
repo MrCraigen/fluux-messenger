@@ -93,8 +93,18 @@ jobs:
           else
             git tag "$TAG" "$GITHUB_SHA"
           fi
-          sdkmanager 'build-tools;36.0.0'
-          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          : "${ANDROID_HOME:?Android SDK is not configured on this runner}"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          if [[ ! -x "$tools/apksigner" || ! -x "$tools/zipalign" || ! -x "$tools/aapt2" ]]; then
+            sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            if [[ ! -x "$sdkmanager" ]]; then
+              sdkmanager=$(command -v sdkmanager) || { echo 'Android sdkmanager not found'; exit 1; }
+            fi
+            "$sdkmanager" --sdk_root="$ANDROID_HOME" 'build-tools;36.0.0'
+          fi
+          test -x "$tools/apksigner"
+          test -x "$tools/zipalign"
+          test -x "$tools/aapt2"
 
       - name: Download unsigned APK
         uses: actions/download-artifact@v7
@@ -143,3 +153,4 @@ jobs:
           path: ${{ runner.temp }}/fluux-signed/
           if-no-files-found: error
           retention-days: 30
+
